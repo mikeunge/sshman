@@ -7,6 +7,9 @@ INST       = ~/.local/bin
 CONF_DEST  = ~/.config/sshman/
 CONF       = ./config/sshman.json
 
+# fetch the Go version from go.mod, even if the env sets GOTOOLCHAIN=local
+export GOTOOLCHAIN = auto
+
 .PHONY: all clean build run install
 
 all: run
