@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/signal"
 
 	"github.com/mikeunge/sshman/pkg/logger"
 	"golang.org/x/crypto/ssh"
@@ -60,6 +61,14 @@ func (s *SSHServer) SpawnShell(ctx context.Context) error {
 		}
 	}()
 
+	// subscribe before reading the initial size, so no resize is lost in between
+	winch := make(chan os.Signal, 1)
+	notifyResize(winch)
+	defer func() {
+		signal.Stop(winch)
+		close(winch)
+	}()
+
 	w, h, err := term.GetSize(fd)
 	if err != nil {
 		if s.Logger != nil {
@@ -78,16 +87,16 @@ func (s *SSHServer) SpawnShell(ctx context.Context) error {
 		ssh.TTY_OP_OSPEED: 14400,
 	}
 
-	term := os.Getenv("TERM")
-	if term == "" {
-		term = "xterm-256color"
+	termType := os.Getenv("TERM")
+	if termType == "" {
+		termType = "xterm-256color"
 	}
 
 	if s.Logger != nil {
-		s.Logger.Log(logger.DEBUG, fmt.Sprintf("Requesting PTY with TERM=%s", term), "connect", s.SessionID)
+		s.Logger.Log(logger.DEBUG, fmt.Sprintf("Requesting PTY with TERM=%s", termType), "connect", s.SessionID)
 	}
 
-	if err := session.RequestPty(term, h, w, modes); err != nil {
+	if err := session.RequestPty(termType, h, w, modes); err != nil {
 		if s.Logger != nil {
 			s.Logger.LogError("Failed to request PTY", "connect", s.SessionID, err)
 		}
@@ -108,6 +117,8 @@ func (s *SSHServer) SpawnShell(ctx context.Context) error {
 		}
 		return fmt.Errorf("session shell: %s", err)
 	}
+
+	go forwardResize(winch, func() (int, int, error) { return term.GetSize(fd) }, session.WindowChange)
 
 	if s.Logger != nil {
 		s.Logger.Log(logger.INFO, "Shell started successfully, waiting for session to complete", "connect", s.SessionID)
@@ -134,4 +145,14 @@ func (s *SSHServer) SpawnShell(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// forwardResize sends the current terminal size to the remote PTY on every signal, until winch is closed.
+func forwardResize(winch <-chan os.Signal, getSize func() (w, h int, err error), windowChange func(h, w int) error) {
+	for range winch {
+		if w, h, err := getSize(); err == nil {
+			// a failed send means the session is gone, session.Wait reports that
+			_ = windowChange(h, w)
+		}
+	}
 }
