@@ -23,7 +23,7 @@ build: clean
 	$(CC) build -tags sqlite_omit_load_extension -o $(BINS) $(SRC)
 
 run:
-	$(CC) run $(SRC) --about
+	$(CC) run $(SRC) about
 
 install: build 
 	mkdir -p $(INST)

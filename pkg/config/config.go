@@ -1,10 +1,10 @@
 package config
 
 import (
+	"cmp"
 	"encoding/json"
-	"fmt"
-	"reflect"
-	"slices"
+	"os"
+	"path/filepath"
 
 	"github.com/mikeunge/sshman/pkg/helpers"
 )
@@ -23,81 +23,30 @@ type Config struct {
 	DecryptionRetries int    `json:"decryptionRetries"`
 }
 
-// Paths to validate
-var PathsToValidate = []string{
-	"DatabasePath",
-	"LoggingPath",
-}
-
+// Parse reads the config file, everything it does not set keeps its default.
 func Parse(path string) (Config, error) {
-	var config = Config{}
-
-	path = helpers.SanitizePath(path)
-	if !helpers.FileExists(path) {
-		return defaultConfig(), nil
-	}
-
-	data, err := helpers.ReadFile(path)
-	if err != nil {
-		return config, err
-	}
-
-	if err = json.Unmarshal(data, &config); err != nil {
-		return config, err
-	}
-
-	config.sanitizeConfigPaths()
-	if err := config.validatePaths(PathsToValidate, true); err != nil {
-		return config, err
-	}
-	return config, nil
-}
-
-func (c *Config) validatePaths(objectNames []string, createIfNotExist bool) error {
-	objectValues := reflect.ValueOf(*c)
-	objectValueTypes := objectValues.Type()
-
-	for i := 0; i < objectValues.NumField(); i++ {
-		var (
-			ok       bool
-			objValue string
-		)
-
-		objName := objectValueTypes.Field(i).Name
-		if !slices.Contains(objectNames, objName) {
-			continue
-		}
-
-		if objValue, ok = objectValues.Field(i).Interface().(string); !ok {
-			return fmt.Errorf("could not transform %+v into string", objectValues.Field(i).Interface())
-		}
-
-		if helpers.PathExists(objValue) {
-			continue
-		} else if !helpers.PathExists(objValue) && !createIfNotExist {
-			continue
-		}
-
-		if err := helpers.CreatePathIfNotExist(objValue); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func defaultConfig() Config {
 	config := Config{
-		DatabasePath:      defaultDatabasePath,
-		LoggingPath:       defaultLoggingPath,
 		MaskInput:         defaultMaskInput,
 		DecryptionRetries: defaultDecryptionRetries,
 	}
-	config.sanitizeConfigPaths()
-	config.validatePaths(PathsToValidate, true)
-	return config
-}
 
-func (c *Config) sanitizeConfigPaths() {
-	c.DatabasePath = helpers.SanitizePath(c.DatabasePath)
-	c.LoggingPath = helpers.SanitizePath(c.LoggingPath)
+	path = helpers.SanitizePath(path)
+	if helpers.FileExists(path) {
+		data, err := helpers.ReadFile(path)
+		if err != nil {
+			return config, err
+		}
+		if err = json.Unmarshal(data, &config); err != nil {
+			return config, err
+		}
+	}
+
+	config.DatabasePath = helpers.SanitizePath(cmp.Or(config.DatabasePath, defaultDatabasePath))
+	config.LoggingPath = helpers.SanitizePath(cmp.Or(config.LoggingPath, defaultLoggingPath))
+	for _, p := range []string{config.DatabasePath, config.LoggingPath} {
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+			return config, err
+		}
+	}
+	return config, nil
 }

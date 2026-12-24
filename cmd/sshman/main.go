@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"os"
 
 	"github.com/mikeunge/sshman/internal/cli"
@@ -18,112 +17,47 @@ const (
 )
 
 func main() {
-	var err error
-	var cfg config.Config
-	var app = cli.App{
+	app := cli.App{
 		Name:        "sshman",
 		Description: "SSH connection management tool.",
 		Author:      "@mikeunge",
-		Version:     "1.4.0",
+		Version:     "2.0.0",
 		Github:      "https://github.com/mikeunge/sshman",
+		Open:        openService,
 	}
 
-	args, argsFound, err := app.New()
-	if err != nil {
-		os.Exit(1)
-	}
-
-	if cfg, err = config.Parse(defaultConfigPath); err != nil {
+	if err := app.New().Execute(); err != nil {
 		pterm.Error.Printf("%s\n", err.Error())
 		os.Exit(1)
+	}
+}
+
+func openService() (*profiles.ProfileService, func(), error) {
+	cfg, err := config.Parse(defaultConfigPath)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	db := &database.DB{Path: cfg.DatabasePath}
 	if err = db.Connect(); err != nil {
-		pterm.Error.Printf("%s\n", err.Error())
-		os.Exit(1)
+		return nil, nil, err
 	}
-	defer db.Disconnect()
 
-	logger, err := logger.NewLogger(cfg)
+	log, err := logger.NewLogger(cfg)
 	if err != nil {
 		pterm.Warning.Printf("Could not initialize logger: %v\n", err)
-		logger = nil // We'll handle the nil logger case in the ProfileService
+		log = nil // a nil logger is valid and drops everything
 	}
-	defer func() {
-		if logger != nil {
-			logger.Close()
-		}
-	}()
 
-	profileService := profiles.ProfileService{
+	service := &profiles.ProfileService{
 		DB:                db,
 		MaskInput:         cfg.MaskInput,
 		DecryptionRetries: cfg.DecryptionRetries,
-		Logger:            logger,
+		Logger:            log,
 	}
-
-	nonValidCommands := []string{"no-encrypt", "id", "alias", "from", "to"}
-	command, _ := determineNextStep(args, argsFound, nonValidCommands)
-
-	switch command {
-	case "list":
-		err = profileService.ProfilesList()
-	case "connect":
-		additionalArg := getAdditionalArg(args, argsFound)
-		err = profileService.ConnectToServer(additionalArg)
-	case "delete":
-		additionalArg := getAdditionalArg(args, argsFound)
-		err = profileService.DeleteProfile(additionalArg)
-	case "export":
-		additionalArg := getAdditionalArg(args, argsFound)
-		err = profileService.ExportProfile(additionalArg)
-	case "import":
-		additionalArg := args["import"].(*string)
-		err = profileService.ImportProfile(*additionalArg)
-	case "new":
-		err = profileService.NewProfile(*argsFound["no-encryption"])
-	case "update":
-		additionalArg := getAdditionalArg(args, argsFound)
-		err = profileService.UpdateProfile(additionalArg)
-	case "scp":
-		fromArg := args["from"].(*string)
-		toArg := args["to"].(*string)
-		err = profileService.SCPFile(*fromArg, *toArg)
-	default:
-		os.Exit(0)
+	release := func() {
+		log.Close()
+		db.Disconnect()
 	}
-
-	if err != nil {
-		fmt.Println()
-		pterm.Error.Printf("%s\n", err.Error())
-		os.Exit(1)
-	}
-	os.Exit(0)
-}
-
-func getAdditionalArg(args map[string]interface{}, found map[string]*bool) string {
-	if *found["id"] {
-		return fmt.Sprintf("%d", *args["id"].(*int))
-	} else if *found["alias"] {
-		return *args["alias"].(*string)
-	} else if *found["decrypt"] {
-		return "decrypt"
-	}
-	return ""
-}
-
-func determineNextStep(args map[string]interface{}, found map[string]*bool, filter []string) (string, error) {
-	for key := range args {
-		valid := true
-		for _, f := range filter {
-			if f == key {
-				valid = false
-			}
-		}
-		if *found[key] && valid {
-			return key, nil
-		}
-	}
-	return "", fmt.Errorf("no parameters to parse")
+	return service, release, nil
 }

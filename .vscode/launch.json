@@ -11,7 +11,7 @@
       "mode": "auto",
       "cwd": "${workspaceFolder}",
       "program": "cmd/sshman/main.go",
-      "args": ["--export", "--decrypt"]
+      "args": ["export", "--decrypt"]
     }
   ]
 }
