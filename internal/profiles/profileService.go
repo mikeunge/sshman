@@ -2,6 +2,7 @@ package profiles
 
 import (
 	"encoding/csv"
+	"errors"
 	"fmt"
 	"log"
 	"path/filepath"
@@ -247,7 +248,7 @@ func (s *ProfileService) UpdateProfile(p string) error {
 		if s.Logger != nil {
 			s.Logger.LogError(errMsg, "update", sessionID, err)
 		}
-		return fmt.Errorf(errMsg)
+		return errors.New(errMsg)
 	}
 
 	fmt.Println()
@@ -449,7 +450,7 @@ func (s *ProfileService) ConnectToServer(p string) error {
 		if s.Logger != nil {
 			s.Logger.LogError(errMsg, "connect", sessionID, err)
 		}
-		return fmt.Errorf(errMsg)
+		return errors.New(errMsg)
 	}
 
 	if err = s.connect(&profile); err != nil {
@@ -531,7 +532,7 @@ func (s *ProfileService) ImportProfile(path string) error {
 	for _, profile := range profiles {
 		_, err := s.DB.CreateSSHProfile(profile)
 		if err != nil {
-			log.Printf("Could not create profile %s, error: %s\n", profile, err.Error())
+			log.Printf("Could not create profile %s, error: %s\n", profile.Alias, err.Error())
 		}
 	}
 
@@ -677,9 +678,9 @@ func (s *ProfileService) SCPFile(from, to string) error {
 	} else {
 		errMsg := "either source or destination must reference a profile (format: profile_alias:path)"
 		if s.Logger != nil {
-			s.Logger.LogError("Invalid SCP path format", "scp", sessionID, fmt.Errorf(errMsg))
+			s.Logger.LogError("Invalid SCP path format", "scp", sessionID, errors.New(errMsg))
 		}
-		return fmt.Errorf(errMsg)
+		return errors.New(errMsg)
 	}
 
 	// Resolve profile by identifier (alias or ID)
@@ -688,7 +689,7 @@ func (s *ProfileService) SCPFile(from, to string) error {
 		if s.Logger != nil {
 			s.Logger.LogError(errMsg, "scp", sessionID, err)
 		}
-		return fmt.Errorf(errMsg)
+		return errors.New(errMsg)
 	}
 
 	if profile, err = s.DB.GetSSHProfileById(profileId); err != nil {
@@ -707,7 +708,7 @@ func (s *ProfileService) SCPFile(from, to string) error {
 		if s.Logger != nil {
 			s.Logger.LogError(errMsg, "scp", sessionID, err)
 		}
-		return fmt.Errorf(errMsg)
+		return errors.New(errMsg)
 	}
 
 	// Establish SSH connection for SCP (without interactive shell)
@@ -725,7 +726,7 @@ func (s *ProfileService) SCPFile(from, to string) error {
 			if s.Logger != nil {
 				s.Logger.LogError(errMsg, "scp", sessionID, err)
 			}
-			return fmt.Errorf(errMsg)
+			return errors.New(errMsg)
 		}
 	} else {
 		if err = server.ConnectSSHServerWithPassword(profile.Password); err != nil {
@@ -733,7 +734,7 @@ func (s *ProfileService) SCPFile(from, to string) error {
 			if s.Logger != nil {
 				s.Logger.LogError(errMsg, "scp", sessionID, err)
 			}
-			return fmt.Errorf(errMsg)
+			return errors.New(errMsg)
 		}
 	}
 
