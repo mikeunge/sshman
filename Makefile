@@ -28,7 +28,7 @@ run:
 install: build 
 	mkdir -p $(INST)
 	ditto $(BINS) $(INST)/$(TARGET)
-	cp -vn $(CONF) $(CONF_DEST)
+	test -f $(CONF_DEST)$(notdir $(CONF)) || cp -v $(CONF) $(CONF_DEST)
 
 uninstall: clean
 	sudo rm -f $(INST)/$(TARGET)
