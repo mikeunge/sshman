@@ -23,7 +23,7 @@ type ProfileService struct {
 	KeyPath           string
 	MaskInput         bool
 	DecryptionRetries int
-	Logger          *logger.Logger
+	Logger            *logger.Logger
 }
 
 func (s *ProfileService) NewProfile(skipEncryption bool) error {
@@ -712,11 +712,11 @@ func (s *ProfileService) SCPFile(from, to string) error {
 
 	// Establish SSH connection for SCP (without interactive shell)
 	server := ssh.SSHServer{
-		User: profile.User,
-		Host: profile.Host,
+		User:             profile.User,
+		Host:             profile.Host,
 		SecureConnection: false,
-		Logger: s.Logger,
-		SessionID: sessionID,
+		Logger:           s.Logger,
+		SessionID:        sessionID,
 	}
 
 	if profile.AuthType == database.AuthTypePrivateKey {
@@ -791,4 +791,3 @@ func (s *ProfileService) SCPFile(from, to string) error {
 	pterm.Success.Println("File transfer completed successfully!")
 	return nil
 }
-
