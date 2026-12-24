@@ -3,10 +3,9 @@ package database
 import (
 	"database/sql"
 	"fmt"
+	"os"
 	"strings"
 	"time"
-
-	"github.com/mikeunge/sshman/pkg/helpers"
 )
 
 type DB struct {
@@ -45,43 +44,37 @@ func GetAuthTypeFromName(s string) (SSHProfileAuthType, error) {
 
 // SSH profile model
 type SSHProfile struct {
-	Id              int64
-	Alias           string
-	Host            string
-	User            string
-	Password        string
-	PrivateKey      []byte
-	StartupCommand  string
-	AuthType        SSHProfileAuthType
-	Encrypted       bool
-	CTime           time.Time
-	MTime           time.Time
+	Id             int64
+	Alias          string
+	Host           string
+	User           string
+	Password       string
+	PrivateKey     []byte
+	StartupCommand string
+	AuthType       SSHProfileAuthType
+	Encrypted      bool
+	CTime          time.Time
+	MTime          time.Time
 }
 
 func (d *DB) Connect() error {
-	var err error
-	var initDb = false
-
-	if !helpers.PathExists(d.Path) {
-		initDb = true
+	// the database holds credentials, only the owner may read it
+	file, err := os.OpenFile(d.Path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	file.Close()
+	if err := os.Chmod(d.Path, 0600); err != nil {
+		return err
 	}
 
 	if d.db, err = sql.Open("sqlite3", d.Path); err != nil {
 		return err
 	}
-
-	if initDb {
-		if err := d.initDatabase(); err != nil {
-			return err
-		}
-	}
-
-	// Run migrations to ensure schema is up to date
-	if err := d.runMigrations(); err != nil {
+	if _, err := d.db.Exec(QueryCreateTable); err != nil {
 		return err
 	}
-
-	return nil
+	return d.runMigrations()
 }
 
 func (d *DB) runMigrations() error {
@@ -92,8 +85,8 @@ func (d *DB) runMigrations() error {
 		// Check if it's a duplicate column error - these are acceptable
 		errStr := err.Error()
 		if !strings.Contains(errStr, "duplicate column name") &&
-		   !strings.Contains(errStr, "already exists") &&
-		   !strings.Contains(errStr, "column already exists") {
+			!strings.Contains(errStr, "already exists") &&
+			!strings.Contains(errStr, "column already exists") {
 			// If it's not a "column already exists" error, return it
 			return err
 		}

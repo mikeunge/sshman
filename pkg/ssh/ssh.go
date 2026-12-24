@@ -2,131 +2,67 @@ package ssh
 
 import (
 	"fmt"
+	"net"
+	"strconv"
+	"time"
 
-	"github.com/melbahja/goph"
-	cryptSSH "golang.org/x/crypto/ssh"
+	"github.com/mikeunge/sshman/pkg/helpers"
 	"github.com/mikeunge/sshman/pkg/logger"
+	"golang.org/x/crypto/ssh"
 )
 
+const dialTimeout = 20 * time.Second
+
 type SSHServer struct {
-	User             string
-	Host             string
-	SecureConnection bool
-	Client           *goph.Client
-	Logger           *logger.Logger
-	SessionID        string
+	User string
+	Host string // host or host:port
+	// ConfirmHostKey decides if the key of a host that is not in known_hosts gets trusted
+	ConfirmHostKey func(host, fingerprint string) bool
+	Client         *ssh.Client
+	Logger         *logger.Logger
+	SessionID      string
 }
 
-func (s SSHServer) generateSSHClient(auth goph.Auth) (*goph.Client, error) {
-	if s.SecureConnection {
-		client, err := goph.New(s.User, s.Host, auth)
-		if err != nil {
-			return &goph.Client{}, err
-		}
-		return client, nil
-	}
-
-	client, err := goph.NewUnknown(s.User, s.Host, auth)
-	if err != nil {
-		return &goph.Client{}, err
-	}
-	return client, nil
-}
-
-// ConnectSSHServerWithPrivateKey()
-//
-// @param privateKeyFilePath Path to the SSH RSA private key
-// @param config             SSH server configuration
-//
-// @return error
 func (s *SSHServer) ConnectSSHServerWithPrivateKey(privateKey []byte) error {
-	if s.Logger != nil {
-		s.Logger.Log(logger.DEBUG, "Starting SSH connection with private key authentication", "connect", s.SessionID)
-	}
-
-	signer, err := cryptSSH.ParsePrivateKey(privateKey)
+	signer, err := ssh.ParsePrivateKey(privateKey)
 	if err != nil {
-		if s.Logger != nil {
-			s.Logger.LogError("Failed to parse private key", "connect", s.SessionID, err)
-		}
+		s.Logger.LogError("Failed to parse private key", "connect", s.SessionID, err)
 		return err
 	}
-
-	if s.Logger != nil {
-		s.Logger.Log(logger.DEBUG, "Successfully parsed private key, initiating connection", "connect", s.SessionID)
-	}
-
-	auth := goph.Auth{cryptSSH.PublicKeys(signer)}
-	client, err := s.generateSSHClient(auth)
-	if err != nil {
-		if s.Logger != nil {
-			s.Logger.LogError("Failed to establish SSH connection with private key", "connect", s.SessionID, err)
-		}
-		return err
-	}
-
-	s.Client = client
-
-	if s.Logger != nil {
-		s.Logger.Log(logger.INFO, "SSH connection established with private key authentication", "connect", s.SessionID)
-	}
-
-	return nil
+	return s.dial(ssh.PublicKeys(signer))
 }
 
-// ConnectSSHServerWithPassword()
-//
-// @param password  Password for authentication
-// @param config    SSH server configuration
-//
-// @return error
 func (s *SSHServer) ConnectSSHServerWithPassword(password string) error {
-	if s.Logger != nil {
-		s.Logger.Log(logger.DEBUG, "Starting SSH connection with password authentication", "connect", s.SessionID)
-	}
-
-	auth := goph.Password(password)
-	client, err := s.generateSSHClient(auth)
-	if err != nil {
-		if s.Logger != nil {
-			s.Logger.LogError("Failed to establish SSH connection with password", "connect", s.SessionID, err)
-		}
-		return err
-	}
-	s.Client = client
-
-	if s.Logger != nil {
-		s.Logger.Log(logger.INFO, "SSH connection established with password authentication", "connect", s.SessionID)
-	}
-
-	return nil
+	return s.dial(ssh.Password(password))
 }
 
-// ExecuteCommand executes a command on the remote server
-func (s *SSHServer) ExecuteCommand(command string) (string, error) {
-	if s.Client == nil {
-		err := fmt.Errorf("client is not initialized")
-		if s.Logger != nil {
-			s.Logger.LogError("Cannot execute command, SSH client not initialized", "execute", s.SessionID, err)
-		}
-		return "", err
-	}
-
-	if s.Logger != nil {
-		s.Logger.Log(logger.DEBUG, fmt.Sprintf("Executing command: %s", command), "execute", s.SessionID)
-	}
-
-	output, err := s.Client.Run(command)
+func (s *SSHServer) dial(auth ssh.AuthMethod) error {
+	host, port, err := helpers.SplitHostPort(s.Host)
 	if err != nil {
-		if s.Logger != nil {
-			s.Logger.LogError(fmt.Sprintf("Failed to execute command: %s", command), "execute", s.SessionID, err)
-		}
-		return "", err
+		return err
+	}
+	addr := net.JoinHostPort(host, strconv.Itoa(int(port)))
+
+	file, err := knownHostsFile()
+	if err != nil {
+		return fmt.Errorf("cannot open known_hosts: %v", err)
+	}
+	callback, algorithms, err := hostKeyCheck(file, addr, s.ConfirmHostKey)
+	if err != nil {
+		return fmt.Errorf("cannot read known_hosts: %v", err)
 	}
 
-	if s.Logger != nil {
-		s.Logger.Log(logger.DEBUG, fmt.Sprintf("Command executed successfully: %s", command), "execute", s.SessionID)
+	s.Client, err = ssh.Dial("tcp", addr, &ssh.ClientConfig{
+		User:              s.User,
+		Auth:              []ssh.AuthMethod{auth},
+		Timeout:           dialTimeout,
+		HostKeyCallback:   callback,
+		HostKeyAlgorithms: algorithms,
+	})
+	if err != nil {
+		s.Logger.LogError("Failed to establish SSH connection", "connect", s.SessionID, err)
+		return err
 	}
-
-	return string(output), nil
+	s.Logger.Log(logger.INFO, "SSH connection established", "connect", s.SessionID)
+	return nil
 }

@@ -1,21 +1,20 @@
 package helpers
 
 import (
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
-	"io"
-	"io/fs"
 	"net"
+	"net/netip"
 	"os"
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 )
+
+const defaultSSHPort = 22
+
+var hostnamePattern = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*$`)
 
 func SanitizePath(path string) string {
 	sPath := path
@@ -34,92 +33,8 @@ func SanitizePath(path string) string {
 }
 
 func FileExists(path string) bool {
-	if info, err := os.Stat(path); os.IsNotExist(err) {
-		return false
-	} else {
-		return !info.IsDir()
-	}
-}
-
-func PathExists(path string) bool {
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		return false
-	}
-
-	return true
-}
-
-func PathIsFile(path string) (bool, error) {
-	var err error
-	var info os.FileInfo
-
-	if info, err = os.Stat(path); err != nil {
-		return false, err
-	}
-	if info.IsDir() {
-		return false, nil
-	}
-	return true, nil
-}
-
-func CreatePathIfNotExist(path string) error {
-	// check if we deal with a path or a filepath
-	if len(strings.Split(GetFileName(path), ".")) > 1 {
-		path = strings.Join(strings.Split(path, "/")[:len(strings.Split(path, "/"))-1], "/")
-	}
-	if PathExists(path) {
-		return nil
-	}
-	if err := os.MkdirAll(path, os.ModePerm); err != nil {
-		return err
-	}
-	return nil
-}
-
-func RemovePath(path string) error {
-	if err := os.Remove(path); err != nil {
-		return err
-	}
-	return nil
-}
-
-func GetFileNameWithoutExtension(path string) string {
-	return strings.Split(GetFileName(path), ".")[0]
-}
-
-func GetFileName(path string) string {
-	return strings.Split(path, "/")[len(strings.Split(path, "/"))-1]
-}
-
-func GetFilesInDir(path string) ([]string, error) {
-	var files []string
-
-	if !PathExists(path) {
-		return files, fmt.Errorf("path '%s' does not exist", path)
-	}
-
-	// recursivly search for files in provided path
-	err := filepath.WalkDir(path, func(path string, dir fs.DirEntry, err error) error {
-		if !dir.IsDir() {
-			files = append(files, path)
-		}
-		return nil
-	})
-	if err != nil {
-		return files, err
-	}
-
-	return files, nil
-}
-
-func CreateHash(str string) string {
-	hash := sha256.New()
-	hash.Write([]byte(str))
-	return fmt.Sprintf("%x", hash.Sum(nil))
-}
-
-func WriteToFile(path string, data string, perm os.FileMode) error {
-	return os.WriteFile(path, []byte(data), perm)
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
 }
 
 func ReadFile(path string) ([]byte, error) {
@@ -130,85 +45,26 @@ func ReadFile(path string) ([]byte, error) {
 	return data, nil
 }
 
-func ValidateInputLength(input string, minLen, maxLen int) bool {
-	if len(input) < minLen || len(input) > maxLen {
-		return false
-	}
-	return true
-}
-
-func IsValidIp(host string) bool {
-	if ip := net.ParseIP(host); ip == nil {
-		return false
-	}
-	return true
-}
-
-func IsValidUrl(uri string) bool {
-	if uri == "localhost" {
-		return true
+// SplitHostPort parses "host" or "host:port", the port defaults to 22.
+func SplitHostPort(s string) (string, uint16, error) {
+	if _, err := netip.ParseAddr(s); err == nil {
+		return s, defaultSSHPort, nil
 	}
 
-	re := regexp.MustCompile(`^(http:\/\/www\.|https:\/\/www\.|http:\/\/|https:\/\/|\/|\/\/)?[A-z0-9_-]*?[:]?[A-z0-9_-]*?[@]?[A-z0-9]+([\-\.]{1}[a-z0-9]+)*\.[a-z]{2,5}(:[0-9]{1,5})?(\/.*)?$`)
-	return re.MatchString(uri)
-}
-
-func EncryptString(data string, encKey string) (string, error) {
-	//Since the key is in string, we need to convert decode it to bytes
-	key, _ := hex.DecodeString(encKey)
-	plaintext := []byte(data)
-
-	//Create a new Cipher Block from the key
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return "", err
+	host, port := s, uint64(defaultSSHPort)
+	if strings.Contains(s, ":") {
+		h, p, err := net.SplitHostPort(s)
+		if err != nil {
+			return "", 0, fmt.Errorf("'%s' is not a valid host, expected host or host:port", s)
+		}
+		if port, err = strconv.ParseUint(p, 10, 16); err != nil || port == 0 {
+			return "", 0, fmt.Errorf("'%s' is not a valid port", p)
+		}
+		host = h
 	}
 
-	//Create a new GCM - https://en.wikipedia.org/wiki/Galois/Counter_Mode
-	//https://golang.org/pkg/crypto/cipher/#NewGCM
-	aesGCM, err := cipher.NewGCM(block)
-	if err != nil {
-		return "", err
+	if _, err := netip.ParseAddr(host); err != nil && !hostnamePattern.MatchString(host) {
+		return "", 0, fmt.Errorf("'%s' is not a valid hostname or ip address", host)
 	}
-
-	//Create a nonce. Nonce should be from GCM
-	nonce := make([]byte, aesGCM.NonceSize())
-	if _, err = io.ReadFull(rand.Reader, nonce); err != nil {
-		return "", err
-	}
-	//Encrypt the data using aesGCM.Seal
-
-	//Since we don't want to save the nonce somewhere else in this case, we add it as a prefix to the encrypted data. The first nonce argument in Seal is the prefix.
-	ciphertext := aesGCM.Seal(nonce, nonce, plaintext, nil)
-	return fmt.Sprintf("%x", ciphertext), nil
-}
-
-func DecryptString(data string, encKey string) (string, error) {
-	key, _ := hex.DecodeString(encKey)
-	enc, _ := hex.DecodeString(data)
-
-	//Create a new Cipher Block from the key
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return "", err
-	}
-
-	//Create a new GCM
-	aesGCM, err := cipher.NewGCM(block)
-	if err != nil {
-		return "", err
-	}
-
-	//Get the nonce size
-	nonceSize := aesGCM.NonceSize()
-
-	//Extract the nonce from the encrypted data
-	nonce, ciphertext := enc[:nonceSize], enc[nonceSize:]
-
-	//Decrypt the data
-	plaintext, err := aesGCM.Open(nil, nonce, ciphertext, nil)
-	if err != nil {
-		return "", err
-	}
-	return string(plaintext), nil
+	return host, uint16(port), nil
 }

@@ -4,7 +4,8 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"strings"
+	"path"
+	"path/filepath"
 
 	"github.com/bramvdbogaerde/go-scp"
 	"github.com/mikeunge/sshman/pkg/ssh"
@@ -22,12 +23,6 @@ func NewSCPCopier(server *ssh.SSHServer) *SCPCopier {
 
 // CopyToRemote uploads a local file to a remote server using true SCP protocol
 func (s *SCPCopier) CopyToRemote(localPath, remotePath string) error {
-	// Check if local file exists
-	if _, err := os.Stat(localPath); os.IsNotExist(err) {
-		return fmt.Errorf("local file does not exist: %s", localPath)
-	}
-
-	// Open the local file for reading
 	file, err := os.Open(localPath)
 	if err != nil {
 		return fmt.Errorf("failed to open local file: %v", err)
@@ -39,10 +34,11 @@ func (s *SCPCopier) CopyToRemote(localPath, remotePath string) error {
 	if err != nil {
 		return fmt.Errorf("failed to get file info: %v", err)
 	}
+	if !fileInfo.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", localPath)
+	}
 
-	// Create an SCP client using the SSH connection
-	// The goph Client embeds *ssh.Client, so we can use it directly
-	client, err := scp.NewClientBySSH(s.SSHServer.Client.Client)
+	client, err := scp.NewClientBySSH(s.SSHServer.Client)
 	if err != nil {
 		return fmt.Errorf("failed to create SCP client: %v", err)
 	}
@@ -50,60 +46,60 @@ func (s *SCPCopier) CopyToRemote(localPath, remotePath string) error {
 
 	// Convert file mode to octal string format required by SCP (e.g., "0644")
 	permStr := fmt.Sprintf("%04o", fileInfo.Mode().Perm())
-
-	// Upload the file using true SCP protocol
-	err = client.CopyFile(context.Background(), file, remotePath, permStr)
-	if err != nil {
+	if err := client.CopyFile(context.Background(), file, remotePath, permStr); err != nil {
 		return fmt.Errorf("failed to upload file via SCP: %v", err)
 	}
-
-	// Verify the file was uploaded by checking if the connection is still alive
-	if s.SSHServer.Client.Client == nil {
-		return fmt.Errorf("SSH connection lost during file transfer")
-	}
-
 	return nil
 }
 
 // CopyFromRemote downloads a remote file to local using true SCP protocol
 func (s *SCPCopier) CopyFromRemote(remotePath, localPath string) error {
-	// Create an SCP client using the SSH connection
-	client, err := scp.NewClientBySSH(s.SSHServer.Client.Client)
+	client, err := scp.NewClientBySSH(s.SSHServer.Client)
 	if err != nil {
 		return fmt.Errorf("failed to create SCP client: %v", err)
 	}
 	defer client.Close()
 
-	// Create the local file for writing
-	file, err := os.Create(localPath)
+	if info, err := os.Stat(localPath); err == nil && info.IsDir() {
+		localPath = filepath.Join(localPath, path.Base(remotePath))
+	}
+	return replaceFile(localPath, func(file *os.File) error {
+		if err := client.CopyFromRemote(context.Background(), file, remotePath); err != nil {
+			return fmt.Errorf("failed to download file via SCP: %v", err)
+		}
+		return nil
+	})
+}
+
+// replaceFile writes to a temporary file next to path and only replaces path if write succeeds.
+func replaceFile(path string, write func(*os.File) error) error {
+	// write through symlinks instead of replacing them
+	if target, err := filepath.EvalSymlinks(path); err == nil {
+		path = target
+	}
+	info, statErr := os.Stat(path)
+	if statErr == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", path)
+	}
+
+	tmpPath := fmt.Sprintf("%s.%d.part", path, os.Getpid())
+	file, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0666)
 	if err != nil {
 		return fmt.Errorf("failed to create local file: %v", err)
 	}
+	defer os.Remove(tmpPath) // no-op after the rename
 	defer file.Close()
 
-	// Download the file using true SCP protocol
-	err = client.CopyFromRemote(context.Background(), file, remotePath)
-	if err != nil {
-		return fmt.Errorf("failed to download file via SCP: %v", err)
+	if statErr == nil {
+		if err := file.Chmod(info.Mode().Perm()); err != nil {
+			return err
+		}
 	}
-
-	return nil
-}
-
-// ParsePath parses a path in the format "identifier:path" to extract identifier and path
-func ParsePath(path string) (identifier, filePath string, err error) {
-	// Look for the first colon to split identifier and path
-	parts := strings.SplitN(path, ":", 2)
-	if len(parts) != 2 {
-		return "", "", fmt.Errorf("invalid path format, expected 'identifier:path'")
+	if err := write(file); err != nil {
+		return err
 	}
-
-	identifier = parts[0]
-	filePath = parts[1]
-
-	if identifier == "" || filePath == "" {
-		return "", "", fmt.Errorf("both identifier and path must be non-empty")
+	if err := file.Close(); err != nil {
+		return err
 	}
-
-	return identifier, filePath, nil
+	return os.Rename(tmpPath, path)
 }

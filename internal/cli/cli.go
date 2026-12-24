@@ -1,11 +1,11 @@
 package cli
 
 import (
-	"os"
+	"github.com/mikeunge/sshman/internal/profiles"
 
-	"github.com/mikeunge/argparser"
 	"github.com/pterm/pterm"
 	"github.com/pterm/pterm/putils"
+	"github.com/spf13/cobra"
 )
 
 type App struct {
@@ -14,53 +14,124 @@ type App struct {
 	Version     string
 	Author      string
 	Github      string
+	// Open returns the service and a function to release it. It only runs for commands that need it.
+	Open func() (*profiles.ProfileService, func(), error)
 }
 
-func (app *App) New() (map[string]interface{}, map[string]*bool, error) {
-	args := make(map[string]interface{}, 0)
-	argsFound := make(map[string]*bool, 0)
+// New builds the root command with all its subcommands.
+func (app *App) New() *cobra.Command {
+	root := &cobra.Command{
+		Use:           app.Name,
+		Short:         app.Description,
+		Version:       app.Version,
+		SilenceErrors: true, // main prints them
+		SilenceUsage:  true,
+	}
+	root.SetVersionTemplate("v{{.Version}}\n")
 
-	parser := argparser.NewParser(app.Name, app.Description)
-	args["version"], argsFound["version"] = parser.Flag("", "--version", &argparser.Options{Required: false, Help: "Prints the version."})
-	args["about"], argsFound["about"] = parser.Flag("", "--about", &argparser.Options{Required: false, Help: "Print information about the app."})
-	args["list"], argsFound["list"] = parser.Flag("-l", "--list", &argparser.Options{Required: false, Help: "Connect to a server with profile."})
-
-	args["connect"], argsFound["connect"] = parser.Flag("-c", "--connect", &argparser.Options{Required: false, Help: "Connect to a server with profile."})
-	args["new"], argsFound["new"] = parser.Flag("-n", "--new", &argparser.Options{Required: false, Help: "Create a new SSH profile."})
-	args["no-encryption"], argsFound["no-encryption"] = parser.Flag("", "--no-encrypt", &argparser.Options{Required: false, Help: "Don't encrypt the profile."})
-	args["update"], argsFound["update"] = parser.Flag("-u", "--update", &argparser.Options{Required: false, Help: "Update an SSH profile."})
-	args["delete"], argsFound["delete"] = parser.Flag("-d", "--delete", &argparser.Options{Required: false, Help: "Delete SSH profiles."})
-	args["export"], argsFound["export"] = parser.Flag("", "--export", &argparser.Options{Required: false, Help: "Export profiles."})
-	args["import"], argsFound["import"] = parser.String("", "--import", &argparser.Options{Required: false, Help: "Import profiles."})
-	args["scp"], argsFound["scp"] = parser.Flag("", "--scp", &argparser.Options{Required: false, Help: "Copy files to/from remote server using profile."})
-	args["from"], argsFound["from"] = parser.String("", "--from", &argparser.Options{Required: false, Help: "Source file path for SCP operation (format: /local/path or profile_alias:/remote/path)."})
-	args["to"], argsFound["to"] = parser.String("", "--to", &argparser.Options{Required: false, Help: "Destination file path for SCP operation (format: /local/path or profile_alias:/remote/path)."})
-
-	args["alias"], argsFound["alias"] = parser.String("-a", "--alias", &argparser.Options{Required: false, Help: "Provide an alias to directly access."})
-	args["id"], argsFound["id"] = parser.Number("-i", "--id", &argparser.Options{Required: false, Help: "Provide an id for directly accessing."})
-	args["decrypt"], argsFound["decrypt"] = parser.Flag("", "--decrypt", &argparser.Options{Required: false, Help: "Decrypt the profile. (used for export)"})
-
-	err := parser.Parse()
-	if err != nil {
-		parser.Usage(err.Error())
-		return args, argsFound, err
+	// run opens the service, calls fn and closes the service again
+	run := func(fn func(s *profiles.ProfileService, args []string) error) func(*cobra.Command, []string) error {
+		return func(_ *cobra.Command, args []string) error {
+			service, release, err := app.Open()
+			if err != nil {
+				return err
+			}
+			defer release()
+			return fn(service, args)
+		}
 	}
 
-	if *argsFound["version"] {
-		pterm.DefaultBasicText.Printf("v%s\n", app.Version)
-		os.Exit(0)
+	list := &cobra.Command{
+		Use:     "list",
+		Aliases: []string{"ls"},
+		Short:   "List all profiles",
+		Args:    cobra.NoArgs,
+		RunE:    run(func(s *profiles.ProfileService, _ []string) error { return s.ProfilesList() }),
 	}
 
-	if *argsFound["about"] {
-		s, _ := pterm.DefaultBigText.WithLetters(
-			putils.LettersFromStringWithStyle("SSH", pterm.FgRed.ToStyle()),
-			putils.LettersFromStringWithStyle("MAN", pterm.FgWhite.ToStyle())).
-			Srender()
-		pterm.DefaultCenter.Println(s)
-		pterm.DefaultCenter.
-			WithCenterEachLineSeparately().
-			Printf("%s - v%s\n%s\n\n"+pterm.Red("Author:")+" %s\n"+pterm.Red("Repository:")+" %s\n", app.Name, app.Version, app.Description, app.Author, app.Github)
-		os.Exit(0)
+	connect := &cobra.Command{
+		Use:   "connect [alias|id]",
+		Short: "Connect to a server",
+		Args:  cobra.MaximumNArgs(1),
+		RunE:  run(func(s *profiles.ProfileService, args []string) error { return s.ConnectToServer(first(args)) }),
 	}
-	return args, argsFound, nil
+
+	var noEncrypt bool
+	newCmd := &cobra.Command{
+		Use:   "new",
+		Short: "Create a new profile",
+		Args:  cobra.NoArgs,
+		RunE:  run(func(s *profiles.ProfileService, _ []string) error { return s.NewProfile(noEncrypt) }),
+	}
+	newCmd.Flags().BoolVar(&noEncrypt, "no-encrypt", false, "don't encrypt the profile")
+
+	update := &cobra.Command{
+		Use:   "update [alias|id]",
+		Short: "Update a profile",
+		Args:  cobra.MaximumNArgs(1),
+		RunE:  run(func(s *profiles.ProfileService, args []string) error { return s.UpdateProfile(first(args)) }),
+	}
+
+	deleteCmd := &cobra.Command{
+		Use:     "delete [alias|id]...",
+		Aliases: []string{"rm"},
+		Short:   "Delete profiles",
+		RunE:    run(func(s *profiles.ProfileService, args []string) error { return s.DeleteProfiles(args) }),
+	}
+
+	cp := &cobra.Command{
+		Use:     "cp <source> <destination>",
+		Short:   "Copy a file from or to a server",
+		Long:    "Copy a file from or to a server.\n\nThe remote side has the format profile:path. Start a local path with ./ if its name has a colon.",
+		Example: "  sshman cp ./app.log web:/tmp/\n  sshman cp web:/var/log/app.log .",
+		Args:    cobra.ExactArgs(2),
+		RunE:    run(func(s *profiles.ProfileService, args []string) error { return s.CopyFile(args[0], args[1]) }),
+	}
+
+	var decrypt bool
+	var output string
+	export := &cobra.Command{
+		Use:   "export [alias|id]...",
+		Short: "Export profiles to a CSV file",
+		RunE: run(func(s *profiles.ProfileService, args []string) error {
+			return s.ExportProfiles(args, decrypt, output)
+		}),
+	}
+	export.Flags().BoolVar(&decrypt, "decrypt", false, "decrypt the profiles, the file then holds plaintext credentials")
+	export.Flags().StringVarP(&output, "output", "o", "", "file to create (default <timestamp>.csv)")
+
+	importCmd := &cobra.Command{
+		Use:   "import <file>",
+		Short: "Import profiles from a CSV file",
+		Args:  cobra.ExactArgs(1),
+		RunE:  run(func(s *profiles.ProfileService, args []string) error { return s.ImportProfiles(args[0]) }),
+	}
+
+	about := &cobra.Command{
+		Use:   "about",
+		Short: "Print information about the app",
+		Args:  cobra.NoArgs,
+		Run:   func(*cobra.Command, []string) { app.printAbout() },
+	}
+
+	root.AddCommand(list, connect, newCmd, update, deleteCmd, cp, export, importCmd, about)
+	return root
+}
+
+func first(args []string) string {
+	if len(args) == 0 {
+		return ""
+	}
+	return args[0]
+}
+
+func (app *App) printAbout() {
+	s, _ := pterm.DefaultBigText.WithLetters(
+		putils.LettersFromStringWithStyle("SSH", pterm.FgRed.ToStyle()),
+		putils.LettersFromStringWithStyle("MAN", pterm.FgWhite.ToStyle())).
+		Srender()
+	pterm.DefaultCenter.Println(s)
+	pterm.DefaultCenter.
+		WithCenterEachLineSeparately().
+		Printf("%s - v%s\n%s\n\n"+pterm.Red("Author:")+" %s\n"+pterm.Red("Repository:")+" %s\n", app.Name, app.Version, app.Description, app.Author, app.Github)
 }

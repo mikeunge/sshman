@@ -2,8 +2,9 @@ package profiles
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
-	"os"
 	"os/signal"
 	"strconv"
 	"strings"
@@ -16,190 +17,93 @@ import (
 	"github.com/pterm/pterm"
 )
 
-type validator func(string) (string, error)
+// resolveProfile finds a profile by alias or id. The alias wins, older versions allowed numeric aliases.
+func (s *ProfileService) resolveProfile(arg string) (database.SSHProfile, error) {
+	profile, err := s.DB.GetSSHProfileByAlias(arg)
+	if !errors.Is(err, sql.ErrNoRows) {
+		return profile, err
+	}
+	if id, parseErr := strconv.ParseInt(arg, 10, 64); parseErr == nil {
+		profile, err = s.DB.GetSSHProfileById(id)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return profile, fmt.Errorf("no profile with alias or id '%s' found", arg)
+	}
+	return profile, err
+}
 
-func parseIdsFromSelectedProfiles(selectedProfiles []string) ([]int64, error) {
-	var ids []int64
-
-	for _, profile := range selectedProfiles {
-		id := strings.Split(profile, " ")[0]
-		if len(id) == 0 {
-			return ids, fmt.Errorf("could not retrieve id from %s", selectedProfiles)
-		}
-
-		iId, err := strconv.ParseInt(id, 10, 64)
+// resolveProfiles finds all given profiles, a profile that is named twice is returned once.
+func (s *ProfileService) resolveProfiles(args []string) ([]database.SSHProfile, error) {
+	var profiles []database.SSHProfile
+	seen := make(map[int64]bool)
+	for _, arg := range args {
+		profile, err := s.resolveProfile(arg)
 		if err != nil {
-			return ids, fmt.Errorf("could not parse id from %s", selectedProfiles)
+			return nil, err
 		}
-		ids = append(ids, iId)
+		if !seen[profile.Id] {
+			seen[profile.Id] = true
+			profiles = append(profiles, profile)
+		}
 	}
-	return ids, nil
+	return profiles, nil
 }
 
-func parseAndVerifyInput(input *pterm.InteractiveTextInputPrinter, verify validator) (string, error) {
-	var t string
+// dial connects to the server of a decrypted profile.
+func (s *ProfileService) dial(profile *database.SSHProfile, sessionID string) (*ssh.SSHServer, error) {
+	server := &ssh.SSHServer{
+		User:           profile.User,
+		Host:           profile.Host,
+		ConfirmHostKey: confirmHostKey,
+		Logger:         s.Logger,
+		SessionID:      sessionID,
+	}
+
 	var err error
-
-	if t, err = input.Show(); err != nil {
-		return t, err
-	}
-	return verify(t)
-}
-
-func profileIsProvided(p string) bool {
-	return len(p) > 0
-}
-
-func parseProfileIdFromArg(p string, s *ProfileService) (int64, error) {
-	var profileId int64
-	var err error
-
-	if profileId, err = strconv.ParseInt(p, 10, 64); err == nil {
-		return profileId, nil
-	}
-
-	profile, err := s.DB.GetSSHProfileByAlias(p)
-	if err != nil {
-		return 0, err
-	}
-	return profile.Id, nil
-}
-
-func (s *ProfileService) connect(profile *database.SSHProfile) error {
-	sessionStart := time.Now()
-	sessionID := fmt.Sprintf("session_%d", sessionStart.Unix())
-
-	server := ssh.SSHServer{
-		User: profile.User,
-		Host: profile.Host,
-		SecureConnection: false,
-		Logger: s.Logger,
-		SessionID: sessionID,
-	}
-
-	if s.Logger != nil {
-		s.Logger.LogWithDetails(
-			logger.INFO,
-			fmt.Sprintf("Attempting to connect to %s@%s", profile.User, profile.Host),
-			"connect",
-			sessionID,
-			"",
-			sessionStart,
-			time.Now(),
-			nil,
-		)
-	}
-
 	if profile.AuthType == database.AuthTypePrivateKey {
-		if err := server.ConnectSSHServerWithPrivateKey(profile.PrivateKey); err != nil {
-			if s.Logger != nil {
-				s.Logger.LogError(fmt.Sprintf("Connection failed to %s@%s", profile.User, profile.Host), "connect", sessionID, err)
-			}
-			return err
-		}
+		err = server.ConnectSSHServerWithPrivateKey(profile.PrivateKey)
 	} else {
-		if err := server.ConnectSSHServerWithPassword(profile.Password); err != nil {
-			if s.Logger != nil {
-				s.Logger.LogError(fmt.Sprintf("Connection failed to %s@%s", profile.User, profile.Host), "connect", sessionID, err)
-			}
-			return err
-		}
+		err = server.ConnectSSHServerWithPassword(profile.Password)
 	}
-
-	// Execute startup command if specified
-	if profile.StartupCommand != "" {
-		if s.Logger != nil {
-			s.Logger.Log(logger.INFO, fmt.Sprintf("Executing startup command: %s", profile.StartupCommand), "connect", sessionID)
-		}
-
-		// Execute the startup command
-		output, err := server.ExecuteCommand(profile.StartupCommand)
-		if err != nil {
-			if s.Logger != nil {
-				s.Logger.LogError(fmt.Sprintf("Failed to execute startup command: %s", profile.StartupCommand), "connect", sessionID, err)
-			}
-			// Don't return error here as it might be expected that some commands don't return immediately (like tmux)
-			// Just log the error and continue
-		} else {
-			if s.Logger != nil {
-				s.Logger.Log(logger.DEBUG, fmt.Sprintf("Startup command output: %s", output), "connect", sessionID)
-			}
-		}
+	if err != nil {
+		return nil, fmt.Errorf("failed to connect to server: %w", err)
 	}
+	return server, nil
+}
 
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
-	ctx, cancel := context.WithCancel(context.Background())
-
-	if s.Logger != nil {
-		s.Logger.Log(logger.INFO, "Starting interactive shell", "connect", sessionID)
+func (s *ProfileService) connect(profile *database.SSHProfile, sessionID string) error {
+	server, err := s.dial(profile, sessionID)
+	if err != nil {
+		return err
 	}
+	defer server.Client.Close()
 
-	go func() {
-		if err := server.SpawnShell(ctx); err != nil {
-			if s.Logger != nil {
-				s.Logger.LogError("Error in shell session", "connect", sessionID, err)
-			}
-			pterm.Error.Printf("%s\n", err.Error())
-		}
-		cancel()
-	}()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
 
-	select {
-	case <-sig:
-		if s.Logger != nil {
-			s.Logger.Log(logger.INFO, "Received signal, terminating session", "connect", sessionID)
-		}
-		cancel()
-	case <-ctx.Done():
-		if s.Logger != nil {
-			s.Logger.Log(logger.INFO, "Session context cancelled", "connect", sessionID)
-		}
+	start := time.Now()
+	if err := server.SpawnShell(ctx, profile.StartupCommand); err != nil {
+		return err
 	}
+	end := time.Now()
 
-	diff := time.Now().Sub(sessionStart)
-	durationArr := strings.Split(time.Time{}.Add(diff).Format("15:04:05"), ":")
-
-	var duration string
-	if durationArr[0] != "00" {
-		duration = fmt.Sprintf("%sh %sm %ss", durationArr[0], durationArr[1], durationArr[2])
-	} else if durationArr[1] != "00" {
-		duration = fmt.Sprintf("%sm %ss", durationArr[1], durationArr[2])
-	} else {
-		duration = fmt.Sprintf("%ss", durationArr[2])
-	}
-
-	if s.Logger != nil {
-		s.Logger.LogWithDetails(
-			logger.INFO,
-			fmt.Sprintf("Session ended for %s@%s (total: %s)", profile.User, profile.Host, duration),
-			"connect",
-			sessionID,
-			diff.String(),
-			sessionStart,
-			time.Now(),
-			nil,
-		)
-	}
-
+	duration := end.Sub(start).Round(time.Second).String()
+	s.Logger.LogWithDetails(logger.INFO, fmt.Sprintf("Session ended for %s@%s", profile.User, profile.Host), "connect", sessionID, duration, start, end, nil)
 	pterm.Info.Printf("Session closed. (total: %s)\n", duration)
 	return nil
 }
 
-// parseSCPPath parses a path in the format "identifier:path" to extract identifier and path
-func parseSCPPath(path string) (identifier, filePath string, err error) {
-	// Look for the first colon to split identifier and path
-	parts := strings.SplitN(path, ":", 2)
-	if len(parts) != 2 {
-		return "", "", fmt.Errorf("invalid path format, expected 'identifier:path'")
+// parseRemotePath splits "profile:path". Paths without a profile are local, as are those that
+// start with "/", "./" or "../", so local files can have a colon in their name.
+func parseRemotePath(path string) (profile, filePath string, isRemote bool) {
+	for _, prefix := range []string{"/", "./", "../"} {
+		if strings.HasPrefix(path, prefix) {
+			return "", path, false
+		}
 	}
-
-	identifier = parts[0]
-	filePath = parts[1]
-
-	if identifier == "" || filePath == "" {
-		return "", "", fmt.Errorf("both identifier and path must be non-empty")
+	profile, filePath, found := strings.Cut(path, ":")
+	if !found || profile == "" || filePath == "" {
+		return "", path, false
 	}
-
-	return identifier, filePath, nil
+	return profile, filePath, true
 }

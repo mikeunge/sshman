@@ -10,75 +10,52 @@ import (
 	"github.com/pterm/pterm"
 )
 
-func decryptProfiles(profiles []database.SSHProfile, maskInput bool, maxTries int, logger *logger.Logger, sessionID string) error {
-	for i := 0; i < len(profiles); i++ {
-		if err := decryptProfile(&profiles[i], maskInput, maxTries, logger, sessionID); err != nil {
-			return err
-		}
-	}
-	return nil
+// decryptProfile asks for the key until it fits or the retries are used up and returns the key.
+func (s *ProfileService) decryptProfile(profile *database.SSHProfile, sessionID string) (string, error) {
+	return decryptWith(profile, max(s.DecryptionRetries, 1), func() (string, error) {
+		return s.askSecret(fmt.Sprintf("\nDecryption Key (%s)", profile.Alias))
+	}, s.Logger, sessionID)
 }
 
-func decryptProfile(profile *database.SSHProfile, maskInput bool, maxTries int, log *logger.Logger, sessionID string) error {
-	var err error
-
-	currentTry := 0
-	if profile.Encrypted {
-		if log != nil {
-			log.Log(logger.INFO, fmt.Sprintf("Starting decryption for profile: %s", profile.Alias), "decrypt", sessionID)
-		}
-
-		for currentTry < maxTries {
-			currentTry++
-			input := pterm.
-				DefaultInteractiveTextInput.
-				WithTextStyle(pterm.NewStyle(pterm.FgDefault)).
-				WithDefaultText(fmt.Sprintf("\nDecryption Key (%s)", profile.Alias))
-			if maskInput {
-				input.Mask = "*"
-			}
-			encKey, _ := input.Show()
-			hash := helpers.CreateHash(encKey)
-			if profile.AuthType == database.AuthTypePassword {
-				if profile.Password, err = helpers.DecryptString(profile.Password, hash); err != nil {
-					if currentTry < maxTries {
-						pterm.Warning.Println("Wrong password, please try again...")
-						if log != nil {
-							log.Log(logger.WARN, fmt.Sprintf("Failed to decrypt password for profile %s, attempt %d/%d", profile.Alias, currentTry, maxTries), "decrypt", sessionID)
-						}
-					} else {
-						if log != nil {
-							log.LogError(fmt.Sprintf("Final decryption attempt failed for profile %s", profile.Alias), "decrypt", sessionID, err)
-						}
-						return err
-					}
-				}
-			} else {
-				if decryptedPrivateKey, err := helpers.DecryptString(string(profile.PrivateKey), hash); err != nil {
-					if currentTry < maxTries {
-						currentTry++
-						pterm.Warning.Println("Wrong password, please try again...")
-						if log != nil {
-							log.Log(logger.WARN, fmt.Sprintf("Failed to decrypt private key for profile %s, attempt %d/%d", profile.Alias, currentTry, maxTries), "decrypt", sessionID)
-						}
-					} else {
-						if log != nil {
-							log.LogError(fmt.Sprintf("Final decryption attempt failed for profile %s", profile.Alias), "decrypt", sessionID, err)
-						}
-						return err
-					}
-				} else {
-					profile.PrivateKey = []byte(decryptedPrivateKey)
-					if log != nil {
-						log.Log(logger.INFO, fmt.Sprintf("Successfully decrypted private key for profile %s", profile.Alias), "decrypt", sessionID)
-					}
-				}
-			}
-		}
-
-		if log != nil {
-			log.Log(logger.INFO, fmt.Sprintf("Completed decryption for profile: %s", profile.Alias), "decrypt", sessionID)
-		}
+func decryptWith(profile *database.SSHProfile, maxTries int, askKey func() (string, error), log *logger.Logger, sessionID string) (string, error) {
+	if !profile.Encrypted {
+		return "", nil
 	}
-	return nil
+
+	for try := 1; ; try++ {
+		key, err := askKey()
+		if err != nil {
+			return "", err
+		}
+
+		auth, err := helpers.DecryptString(authOf(profile), key)
+		if err == nil {
+			setAuth(profile, auth)
+			profile.Encrypted = false
+			log.Log(logger.INFO, fmt.Sprintf("Decrypted profile %s", profile.Alias), "decrypt", sessionID)
+			return key, nil
+		}
+
+		log.LogError(fmt.Sprintf("Failed to decrypt profile %s, attempt %d/%d", profile.Alias, try, maxTries), "decrypt", sessionID, err)
+		if try >= maxTries {
+			return "", fmt.Errorf("could not decrypt profile '%s': %w", profile.Alias, err)
+		}
+		pterm.Warning.Println("Wrong password, please try again...")
+	}
+}
+
+// authOf returns the password or the private key, depending on the auth type.
+func authOf(profile *database.SSHProfile) string {
+	if profile.AuthType == database.AuthTypePrivateKey {
+		return string(profile.PrivateKey)
+	}
+	return profile.Password
+}
+
+func setAuth(profile *database.SSHProfile, auth string) {
+	if profile.AuthType == database.AuthTypePrivateKey {
+		profile.PrivateKey = []byte(auth)
+	} else {
+		profile.Password = auth
+	}
 }

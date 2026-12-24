@@ -33,9 +33,9 @@ type LogEntry struct {
 }
 
 type Logger struct {
-	logFile   *os.File
-	logMutex  sync.Mutex
-	config    config.Config
+	logFile  *os.File
+	logMutex sync.Mutex
+	config   config.Config
 }
 
 func NewLogger(cfg config.Config) (*Logger, error) {
@@ -45,14 +45,18 @@ func NewLogger(cfg config.Config) (*Logger, error) {
 
 	// Ensure log directory exists
 	logDir := filepath.Dir(cfg.LoggingPath)
-	if err := os.MkdirAll(logDir, 0755); err != nil {
+	if err := os.MkdirAll(logDir, 0700); err != nil {
 		return nil, fmt.Errorf("failed to create log directory: %v", err)
 	}
 
 	// Open log file
-	file, err := os.OpenFile(cfg.LoggingPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	file, err := os.OpenFile(cfg.LoggingPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open log file: %v", err)
+	}
+	// logs of older versions were world readable
+	if info, err := file.Stat(); err == nil && info.Mode().IsRegular() {
+		_ = file.Chmod(0600)
 	}
 	logger.logFile = file
 
@@ -82,7 +86,7 @@ func (l *Logger) LogWithDetails(level LogLevel, message string, command string, 
 		StartTime: startTime,
 		EndTime:   endTime,
 	}
-	
+
 	if err != nil {
 		entry.Error = err.Error()
 	}
@@ -104,13 +108,17 @@ func (l *Logger) LogError(message string, command string, sessionID string, err 
 }
 
 func (l *Logger) Close() error {
-	if l.logFile != nil {
+	if l != nil && l.logFile != nil {
 		return l.logFile.Close()
 	}
 	return nil
 }
 
+// writeLog accepts a nil logger, sshman also works without a log file.
 func (l *Logger) writeLog(entry LogEntry) {
+	if l == nil {
+		return
+	}
 	l.logMutex.Lock()
 	defer l.logMutex.Unlock()
 
